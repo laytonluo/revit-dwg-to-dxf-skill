@@ -136,6 +136,63 @@ foreach (var mt in dxf.Entities.MTexts)
 
 ---
 
+## Step C–D 補強：遞迴掃描圖塊與屬性（必做）
+
+> **血淚教訓**：CAD 的樓層標、軸號等文字，**常包在圖塊（INSERT）內**，或是**圖塊屬性（ATTRIB）**。
+> 只讀 `doc.Entities.Texts / .MTexts`（最上層）會「**完全掃不到任何文字**」，預覽一片空白。
+> 這正是原本 Dynamo 流程要用 Bimorph `CADTextData.FromLayers`（能遞迴讀圖塊內文字）的原因。
+> 純 netDxf 要自己遞迴進每個 INSERT 的 Block 定義 + 讀 Attributes，並把座標轉到世界座標。
+
+### 已驗證的 netDxf 3.0.1 API
+- 最上層：`doc.Entities.Texts` / `.MTexts` / `.Inserts`
+- 屬性：`Insert.Attributes`（`netDxf.Collections.AttributeCollection`）→ `Attribute.Value` / `.Tag` / `.Position` / `.Layer`
+- 圖塊內：`Insert.Block.Entities`（`EntityCollection`，含 `Text` / `MText` / 巢狀 `Insert`）
+- 轉換：`Insert.GetTransformation()` → `Matrix3`；`Insert.Position` → `Vector3`；`Insert.Block.Origin` → `Vector3`
+- 運算：`Matrix3 * Vector3`、`Vector3 +/-`、`Matrix3.Identity` 皆可用；`MText.PlainText()` 去格式碼
+
+### 世界座標轉換公式
+對「包在某 Insert 的 Block 內、局部座標 p」的點：
+```
+world = T + M * p
+```
+進入子 Insert 時更新累積轉換 (M, T)：
+```
+M' = M * ins.GetTransformation()
+T' = T + M * ins.Position − M' * ins.Block.Origin
+```
+- 最上層：`M = Matrix3.Identity`、`T = Vector3.Zero`
+- 屬性（ATTRIB）放在「**容器**」座標系（進入子 Insert 之前的 M,T）：`world = T + M * attr.Position`
+
+### 遞迴骨架（C#，已實證可編譯）
+```csharp
+void Walk(Insert ins, Matrix3 m, Vector3 t, List<CadText> outList)
+{
+    foreach (var attr in ins.Attributes)                       // 屬性：容器座標
+        Emit(outList, attr.Value, attr.Position, attr.Layer.Name, "ATTRIB", m, t);
+
+    Matrix3 cm = m * ins.GetTransformation();                  // 子轉換
+    Vector3 ct = t + m * ins.Position - cm * ins.Block.Origin;
+
+    foreach (EntityObject e in ins.Block.Entities)
+    {
+        switch (e)
+        {
+            case Text txt:   Emit(outList, txt.Value,        txt.Position, txt.Layer.Name, "TEXT",  cm, ct); break;
+            case MText mtx:  Emit(outList, mtx.PlainText(),  mtx.Position, mtx.Layer.Name, "MTEXT", cm, ct); break;
+            case Insert ch:  Walk(ch, cm, ct, outList);  break;            // 巢狀，任意深度
+        }
+    }
+}
+void Emit(List<CadText> o, string v, Vector3 p, string layer, string src, Matrix3 m, Vector3 t)
+    => o.Add(new CadText { Value = (v ?? "").Trim(), X = (t + m*p).X, Y = (t + m*p).Y, Layer = layer, Source = src });
+```
+最上層先跑 `doc.Entities.Texts/.MTexts`（identity 轉換），再對每個 `doc.Entities.Inserts` 呼叫 `Walk(ins, Matrix3.Identity, Vector3.Zero, …)`。**圖層過濾在葉節點做**（用各文字自己的 `.Layer`），這樣巢狀在圖塊裡、但圖層為 `A-LEVEL` 的文字也能被正確篩出。
+
+### 診斷
+掃不到資料時，先列出「各圖層文字數（含圖塊內）」——能立刻看出文字是否被讀到、落在哪些圖層，避免盲猜。
+
+---
+
 ## Step E：清除暫存
 
 解析完成（或發生例外）後，刪除暫存 DXF，避免殘留。建議放 `finally`：

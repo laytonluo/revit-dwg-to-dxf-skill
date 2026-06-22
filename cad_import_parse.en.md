@@ -137,6 +137,58 @@ Key points:
 
 ---
 
+## Step C–D deep read: recurse into blocks and attributes (mandatory)
+
+> **Hard-won lesson**: CAD level marks, grid bubbles, etc. are usually **nested inside blocks (INSERT)** or stored as **block ATTRIBUTES (ATTRIB)**. Reading only `doc.Entities.Texts / .MTexts` (top level) finds **no text at all** — a blank preview. This is exactly why the original Dynamo graph needed Bimorph's `CADTextData.FromLayers` (which recurses into blocks). With plain netDxf you must recurse into each INSERT's block definition, read its Attributes, and transform positions to world space.
+
+### Verified netDxf 3.0.1 API
+- Top level: `doc.Entities.Texts` / `.MTexts` / `.Inserts`
+- Attributes: `Insert.Attributes` (`netDxf.Collections.AttributeCollection`) → `Attribute.Value` / `.Tag` / `.Position` / `.Layer`
+- Inside blocks: `Insert.Block.Entities` (`EntityCollection`, holds `Text` / `MText` / nested `Insert`)
+- Transform: `Insert.GetTransformation()` → `Matrix3`; `Insert.Position` → `Vector3`; `Insert.Block.Origin` → `Vector3`
+- Ops: `Matrix3 * Vector3`, `Vector3 +/-`, `Matrix3.Identity`; `MText.PlainText()` strips format codes
+
+### World-coordinate transform
+For a point with local coords `p` inside some Insert's block:
+```
+world = T + M * p
+```
+On entering a child Insert, update the accumulated transform (M, T):
+```
+M' = M * ins.GetTransformation()
+T' = T + M * ins.Position − M' * ins.Block.Origin
+```
+- Top level: `M = Matrix3.Identity`, `T = Vector3.Zero`
+- Attributes (ATTRIB) live in the **containing** coordinate system (the M,T before descending): `world = T + M * attr.Position`
+
+### Recursion skeleton (C#, compiles)
+```csharp
+void Walk(Insert ins, Matrix3 m, Vector3 t, List<CadText> outList)
+{
+    foreach (var attr in ins.Attributes)                       // attributes: containing space
+        Emit(outList, attr.Value, attr.Position, attr.Layer.Name, "ATTRIB", m, t);
+
+    Matrix3 cm = m * ins.GetTransformation();                  // child transform
+    Vector3 ct = t + m * ins.Position - cm * ins.Block.Origin;
+
+    foreach (EntityObject e in ins.Block.Entities)
+    {
+        switch (e)
+        {
+            case Text txt:  Emit(outList, txt.Value,       txt.Position, txt.Layer.Name, "TEXT",  cm, ct); break;
+            case MText mtx: Emit(outList, mtx.PlainText(), mtx.Position, mtx.Layer.Name, "MTEXT", cm, ct); break;
+            case Insert ch: Walk(ch, cm, ct, outList); break;          // nested, any depth
+        }
+    }
+}
+```
+Run `doc.Entities.Texts/.MTexts` first (identity transform), then call `Walk(ins, Matrix3.Identity, Vector3.Zero, …)` for each `doc.Entities.Inserts`. **Filter by layer at the leaf** (each text's own `.Layer`), so text nested in a block but on layer `A-LEVEL` is still picked up.
+
+### Diagnostics
+When nothing is found, first list "text count per layer (including inside blocks)" — it immediately shows whether the text was read and on which layers, instead of guessing.
+
+---
+
 ## Step E: Clean up
 
 After parsing (or on exception), delete the temp DXF so nothing lingers. Prefer `finally`:
